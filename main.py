@@ -255,6 +255,16 @@ def main():
     chat_id = os.environ.get("TELEGRAM_CHAT_ID") or cfg["telegram"]["chat_id"]
     cap = int(cfg.get("max_messages_per_run", 15))
 
+    # Тестовый режим: SEND_TEST=1 -> отправить пробное сообщение и выйти, состояние не трогаем
+    if os.environ.get("SEND_TEST"):
+        first = cfg["searches"][0]
+        ads = fetch_ads(first["url"])
+        tg_send(token, chat_id, "🧪 Тест бота: так будут выглядеть новые объявления")
+        if ads:
+            tg_send(token, chat_id, format_ad(ads[0], first["name"]))
+        print(f"[тест] отправлено тестовое сообщение, объявлений на странице: {len(ads)}")
+        return
+
     state = load_json(STATE_FILE, {})
     seen = state.setdefault("seen", {})
     fails = state.setdefault("fails", {})
