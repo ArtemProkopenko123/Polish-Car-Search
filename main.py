@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Мониторинг новых объявлений otomoto.pl / olx.pl -> Telegram.
 
-Не использует LLM, поэтому токены не тратятся. Запускать по cron каждые 30 минут.
+Не использует LLM, поэтому токены не тратятся. Работает постоянно: проверяет поиски каждые 30 минут
+и принимает команды из Telegram (добавить/удалить ссылку). RUN_ONCE=1 — одна проверка и выход (cron).
 """
 import html
 import json
@@ -19,7 +20,9 @@ BASE = Path(__file__).parent
 CONFIG_FILE = BASE / "config.json"
 # Где хранить состояние: STATE_PATH (явно) или Volume Railway, иначе рядом со скриптом
 _state_dir = os.environ.get("STATE_PATH") or os.environ.get("RAILWAY_VOLUME_MOUNT_PATH")
-STATE_FILE = (Path(_state_dir) / "seen.json") if _state_dir else (BASE / "seen.json")
+DATA_DIR = Path(_state_dir) if _state_dir else BASE
+STATE_FILE = DATA_DIR / "seen.json"
+SEARCHES_FILE = DATA_DIR / "searches.json"
 
 HEADERS = {
     "User-Agent": (
@@ -212,11 +215,11 @@ def fetch_ads(url):
 
 
 # ---------- Telegram ----------
-def tg_send(token, chat_id, text):
+def tg_send(token, chat_id, text, preview=True):
     api = f"https://api.telegram.org/bot{token}/sendMessage"
     for _ in range(3):
         r = requests.post(api, json={"chat_id": chat_id, "text": text, "parse_mode": "HTML",
-                                     "disable_web_page_preview": False}, timeout=20)
+                                     "disable_web_page_preview": not preview}, timeout=20)
         if r.status_code == 429:
             time.sleep(r.json().get("parameters", {}).get("retry_after", 5) + 1)
             continue
@@ -239,7 +242,7 @@ def format_ad(ad, search_name):
     return "\n".join(lines)
 
 
-# ---------- основной цикл ----------
+# ---------- состояние и список поисков ----------
 def load_json(path, default):
     try:
         return json.loads(path.read_text(encoding="utf-8"))
@@ -247,31 +250,49 @@ def load_json(path, default):
         return default
 
 
-def main():
-    cfg = load_json(CONFIG_FILE, None)
-    if cfg is None:
-        sys.exit("Нет config.json")
-    token = os.environ.get("TELEGRAM_BOT_TOKEN") or cfg["telegram"]["token"]
-    chat_id = os.environ.get("TELEGRAM_CHAT_ID") or cfg["telegram"]["chat_id"]
-    cap = int(cfg.get("max_messages_per_run", 15))
+def save_json(path, obj):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(obj, ensure_ascii=False, indent=1), encoding="utf-8")
+    tmp.replace(path)
 
-    # Тестовый режим: SEND_TEST=1 -> отправить пробное сообщение и выйти, состояние не трогаем
-    if os.environ.get("SEND_TEST"):
-        first = cfg["searches"][0]
-        ads = fetch_ads(first["url"])
-        tg_send(token, chat_id, "🧪 Тест бота: так будут выглядеть новые объявления")
-        if ads:
-            tg_send(token, chat_id, format_ad(ads[0], first["name"]))
-        print(f"[тест] отправлено тестовое сообщение, объявлений на странице: {len(ads)}")
-        return
 
+def load_state():
     state = load_json(STATE_FILE, {})
-    seen = state.setdefault("seen", {})
-    fails = state.setdefault("fails", {})
-    inited = set(state.setdefault("initialized", []))
+    state.setdefault("seen", {})
+    state.setdefault("fails", {})
+    state.setdefault("initialized", [])
+    state.setdefault("tg_offset", 0)
+    return state
 
+
+def save_state(state):
+    seen = state["seen"]
+    if len(seen) > MAX_SEEN:
+        for k, _ in sorted(seen.items(), key=lambda kv: kv[1])[: len(seen) - MAX_SEEN]:
+            del seen[k]
+    save_json(STATE_FILE, state)
+
+
+def load_searches(cfg):
+    """Список поисков хранится в searches.json (на Volume) и меняется командами в Telegram.
+    При первом запуске он заполняется из config.json."""
+    data = load_json(SEARCHES_FILE, None)
+    if data is None:
+        data = [{"name": s["name"], "url": s["url"]} for s in cfg.get("searches", [])]
+        save_json(SEARCHES_FILE, data)
+    return data
+
+
+# ---------- проверка объявлений ----------
+def scan(token, chat_id, cfg, state, searches=None):
+    """Проверяет поиски, шлёт новые объявления. Возвращает число отправленных сообщений."""
+    searches = load_searches(cfg) if searches is None else searches
+    seen, fails = state["seen"], state["fails"]
+    inited = set(state["initialized"])
+    cap = int(cfg.get("max_messages_per_run", 15))
     sent = 0
-    for s in cfg["searches"]:
+    for s in searches:
         name, url = s["name"], s["url"]
         try:
             ads = fetch_ads(url)
@@ -282,12 +303,12 @@ def main():
             if fails[name] == FAIL_ALERT_AFTER:
                 tg_send(token, chat_id,
                         f"⚠️ Поиск «{html.escape(name)}» не работает {FAIL_ALERT_AFTER} раза подряд:\n"
-                        f"<code>{html.escape(str(e))[:300]}</code>")
+                        f"<code>{html.escape(str(e))[:300]}</code>", preview=False)
             continue
 
         new = [a for a in ads if a["id"] not in seen]
         if name not in inited:
-            # первый запуск: запоминаем текущие объявления, не заваливая чат
+            # первая проверка нового поиска: запоминаем текущие объявления, чат не засоряем
             for a in new:
                 seen[a["id"]] = int(time.time())
             inited.add(name)
@@ -296,18 +317,198 @@ def main():
 
         for a in reversed(new):  # старые сначала
             if sent >= cap:
-                break  # остальное уйдёт в следующий запуск
+                break  # остальное уйдёт в следующую проверку
             tg_send(token, chat_id, format_ad(a, name))
             seen[a["id"]] = int(time.time())
             sent += 1
             time.sleep(0.5)
         print(f"[{name}] найдено {len(ads)}, новых {len(new)}")
-
-    if len(seen) > MAX_SEEN:
-        for k, _ in sorted(seen.items(), key=lambda kv: kv[1])[: len(seen) - MAX_SEEN]:
-            del seen[k]
     state["initialized"] = sorted(inited)
-    STATE_FILE.write_text(json.dumps(state, ensure_ascii=False, indent=1), encoding="utf-8")
+    save_state(state)
+    return sent
+
+
+# ---------- команды из Telegram ----------
+URL_RE = re.compile(r"https?://\S+")
+HELP = (
+    "Я слежу за новыми объявлениями на otomoto.pl и olx.pl.\n\n"
+    "Просто пришлите ссылку на поиск, и я добавлю её. Можно с названием:\n"
+    "<code>/add ссылка Моё название</code>\n\n"
+    "/list — мои поиски\n"
+    "/remove 2 — удалить поиск №2\n"
+    "/check — проверить прямо сейчас\n"
+    "/help — эта справка"
+)
+
+
+def default_name(url):
+    kind = source_of(url)
+    skip = {"osobowe", "motoryzacja", "samochody", "d"}
+    parts = [x for x in urlparse(url).path.split("/") if x and x not in skip]
+    label = "/".join(parts[:3]) or "поиск"
+    return f"{'Otomoto' if kind == 'otomoto' else 'OLX'}: {label}"[:60]
+
+
+def unique_name(name, searches):
+    names = {s["name"] for s in searches}
+    if name not in names:
+        return name
+    i = 2
+    while f"{name} ({i})" in names:
+        i += 1
+    return f"{name} ({i})"
+
+
+def cmd_add(rest, token, chat_id, cfg, state):
+    m = URL_RE.search(rest)
+    if not m:
+        tg_send(token, chat_id, "Пришлите ссылку на поиск otomoto.pl или olx.pl.", preview=False)
+        return
+    url = m.group(0).rstrip(".,;)")
+    name = (rest.replace(m.group(0), "").strip() or "")[:60]
+    try:
+        source_of(url)
+    except ValueError:
+        tg_send(token, chat_id, "Я понимаю только ссылки otomoto.pl и olx.pl.", preview=False)
+        return
+    searches = load_searches(cfg)
+    if any(s["url"] == url for s in searches):
+        tg_send(token, chat_id, "Такая ссылка уже есть в списке (/list).", preview=False)
+        return
+    try:
+        ads = fetch_ads(url)
+    except Exception as e:  # noqa: BLE001
+        tg_send(token, chat_id,
+                f"Не получилось открыть эту ссылку, поэтому не добавил:\n<code>{html.escape(str(e))[:300]}</code>",
+                preview=False)
+        return
+    name = unique_name(name or default_name(url), searches)
+    now = int(time.time())
+    for a in ads:  # текущие объявления считаем уже просмотренными
+        state["seen"].setdefault(a["id"], now)
+    if name not in state["initialized"]:
+        state["initialized"].append(name)
+    searches.append({"name": name, "url": url})
+    save_json(SEARCHES_FILE, searches)
+    save_state(state)
+    tg_send(token, chat_id,
+            f"✅ Добавил: <b>{html.escape(name)}</b>\nСейчас в поиске {len(ads)} объявлений, "
+            f"их запомнил. Пришлю только новые.\nВсего поисков: {len(searches)}.", preview=False)
+
+
+def cmd_list(token, chat_id, cfg):
+    searches = load_searches(cfg)
+    if not searches:
+        tg_send(token, chat_id, "Список пуст. Пришлите ссылку на поиск, чтобы добавить.", preview=False)
+        return
+    lines = [f"{i}. <b>{html.escape(s['name'])}</b>\n{html.escape(s['url'])}"
+             for i, s in enumerate(searches, 1)]
+    tg_send(token, chat_id, "Мои поиски:\n\n" + "\n\n".join(lines), preview=False)
+
+
+def cmd_remove(rest, token, chat_id, cfg, state):
+    searches = load_searches(cfg)
+    try:
+        idx = int(rest.strip()) - 1
+        if not 0 <= idx < len(searches):
+            raise ValueError
+    except ValueError:
+        tg_send(token, chat_id, "Укажите номер из списка, например: /remove 2 (см. /list).", preview=False)
+        return
+    gone = searches.pop(idx)
+    save_json(SEARCHES_FILE, searches)
+    state["fails"].pop(gone["name"], None)
+    if gone["name"] in state["initialized"]:
+        state["initialized"].remove(gone["name"])
+    save_state(state)
+    tg_send(token, chat_id, f"🗑 Удалил: <b>{html.escape(gone['name'])}</b>. Осталось поисков: {len(searches)}.",
+            preview=False)
+
+
+def handle_message(text, token, chat_id, cfg, state):
+    text = text.strip()
+    if not text:
+        return
+    if not text.startswith("/"):
+        if URL_RE.search(text):  # просто прислали ссылку
+            cmd_add(text, token, chat_id, cfg, state)
+        return
+    cmd, _, rest = text.partition(" ")
+    cmd = cmd.split("@")[0].lower()
+    if cmd in ("/start", "/help"):
+        tg_send(token, chat_id, HELP, preview=False)
+    elif cmd == "/add":
+        cmd_add(rest, token, chat_id, cfg, state)
+    elif cmd == "/list":
+        cmd_list(token, chat_id, cfg)
+    elif cmd == "/remove":
+        cmd_remove(rest, token, chat_id, cfg, state)
+    elif cmd == "/check":
+        tg_send(token, chat_id, "Проверяю…", preview=False)
+        n = scan(token, chat_id, cfg, state)
+        tg_send(token, chat_id, f"Готово. Новых объявлений отправлено: {n}.", preview=False)
+    else:
+        tg_send(token, chat_id, "Не знаю такой команды. /help — список команд.", preview=False)
+
+
+def poll_updates(token, offset, timeout):
+    r = requests.get(f"https://api.telegram.org/bot{token}/getUpdates",
+                     params={"offset": offset, "timeout": timeout, "allowed_updates": '["message"]'},
+                     timeout=timeout + 15)
+    r.raise_for_status()
+    return r.json().get("result", [])
+
+
+# ---------- запуск ----------
+def run_loop(token, chat_id, cfg):
+    interval = int(cfg.get("check_interval_minutes", 30)) * 60
+    state = load_state()
+    offset = state["tg_offset"]
+    last_scan = 0.0
+    print("Бот запущен: проверка каждые", interval // 60, "мин, команды из Telegram включены")
+    while True:
+        if time.time() - last_scan >= interval:
+            try:
+                scan(token, chat_id, cfg, state)
+            except Exception as e:  # noqa: BLE001
+                print(f"ошибка проверки: {e}", file=sys.stderr)
+            last_scan = time.time()
+        try:
+            updates = poll_updates(token, offset, 30)
+        except Exception as e:  # noqa: BLE001
+            print(f"ошибка Telegram: {e}", file=sys.stderr)
+            time.sleep(10)
+            continue
+        for u in updates:
+            offset = u["update_id"] + 1
+            msg = u.get("message") or {}
+            # Команды принимаем только из вашего чата
+            if str((msg.get("chat") or {}).get("id")) != str(chat_id):
+                continue
+            try:
+                handle_message(msg.get("text") or "", token, chat_id, cfg, state)
+            except Exception as e:  # noqa: BLE001
+                print(f"ошибка команды: {e}", file=sys.stderr)
+                try:
+                    tg_send(token, chat_id, f"Ошибка: <code>{html.escape(str(e))[:300]}</code>", preview=False)
+                except Exception:  # noqa: BLE001
+                    pass
+        if updates:
+            state["tg_offset"] = offset
+            save_state(state)
+
+
+def main():
+    cfg = load_json(CONFIG_FILE, None)
+    if cfg is None:
+        sys.exit("Нет config.json")
+    token = os.environ.get("TELEGRAM_BOT_TOKEN") or cfg["telegram"]["token"]
+    chat_id = os.environ.get("TELEGRAM_CHAT_ID") or cfg["telegram"]["chat_id"]
+
+    if os.environ.get("RUN_ONCE"):  # режим для cron: одна проверка и выход
+        scan(token, chat_id, cfg, load_state())
+        return
+    run_loop(token, chat_id, cfg)
 
 
 if __name__ == "__main__":
