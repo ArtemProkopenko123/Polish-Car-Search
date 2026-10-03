@@ -1,17 +1,13 @@
 {
   "telegram": {
-    "token": "REDACTED_TOKEN",
-    "chat_id": "REDACTED_CHAT_ID"
+    "token": "ЗАДАЁТСЯ_ЧЕРЕЗ_RAILWAY_VARIABLES",
+    "chat_id": "ЗАДАЁТСЯ_ЧЕРЕЗ_RAILWAY_VARIABLES"
   },
   "max_messages_per_run": 15,
   "searches": [
     {
       "name": "Otomoto: example",
       "url": "https://www.otomoto.pl/osobowe/"
-    },
-    {
-      "name": "OLX: мой поиск",
-      "url": "https://www.olx.pl/motoryzacja/samochody/skoda/octavia/?search%5Bfilter_float_price%3Ato%5D=60000"
     }
   ]
 }

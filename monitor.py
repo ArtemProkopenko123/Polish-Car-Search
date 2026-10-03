@@ -59,10 +59,12 @@ def ensure_sorted(url, kind):
     """Добавляет сортировку «новые сверху», если её нет в ссылке."""
     p = urlparse(url)
     q = dict(parse_qsl(p.query, keep_blank_values=True))
+    # Всегда «новые сверху», даже если в ссылке другая сортировка (например, по цене):
+    # иначе свежие объявления могут не попасть на первую страницу.
     if kind == "otomoto":
-        q.setdefault("search[order]", "created_at_first:desc")
+        q["search[order]"] = "created_at_first:desc"
     else:
-        q.setdefault("search[order]", "created_at:desc")
+        q["search[order]"] = "created_at:desc"
     return urlunparse(p._replace(query=urlencode(q, safe="[]:")))
 
 
