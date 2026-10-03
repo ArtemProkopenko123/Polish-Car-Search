@@ -78,6 +78,57 @@ def fmt_price(value, currency="PLN"):
 
 # ---------- парсеры ----------
 def parse_otomoto(page_html):
+    """Основной способ: карточки <article> в HTML. Запасной: JSON из __NEXT_DATA__."""
+    soup = BeautifulSoup(page_html, "html.parser")
+    ads, seen_ids = [], set()
+    for art in soup.select("article[data-id]"):
+        link = art.select_one('a[href*="/oferta/"]')
+        if not link:
+            continue  # рекламные/пустые блоки
+        url = urljoin("https://www.otomoto.pl", link["href"]).split("?")[0].split("#")[0]
+        h = art.select_one("h1, h2, h3")
+        title = (h or link).get_text(" ", strip=True) or "(без названия)"
+        m = re.search(r"ID(\w+)\.html", url)
+        ad_id = "otomoto:" + (m.group(1) if m else art["data-id"])
+        if ad_id in seen_ids:
+            continue
+        seen_ids.add(ad_id)
+
+        pieces = list(art.stripped_strings)
+        price = None
+        for i, t in enumerate(pieces):
+            if t in ("PLN", "EUR", "zł") and i > 0 and re.fullmatch(r"[\d\s .,]+", pieces[i - 1]):
+                price = fmt_price(re.sub(r"[^\d]", "", pieces[i - 1]), "PLN" if t == "zł" else t)
+                break
+
+        details = []
+        for dd in art.find_all("dd"):  # год, пробег, топливо, коробка
+            txt = dd.get_text(" ", strip=True)
+            if txt and txt not in details:
+                details.append(txt)
+        paras = [p.get_text(" ", strip=True) for p in art.find_all("p")]
+        specs = next((p for p in paras if re.search(r"\bcm3\b|\bKM\b|\bkW\b", p)), None)
+        if specs:
+            details.append(specs)
+        seller = next((p.split("•")[0].strip() for p in paras if "sprzedawca" in p.lower()), None)
+        if seller:
+            details.append(seller)
+        where = next((p for p in paras if re.search(r"\(.+\)$", p) and "•" not in p), None)
+
+        ads.append({"id": ad_id, "title": title, "price": price,
+                    "details": " • ".join(details), "where": where, "url": url})
+    if ads:
+        return ads
+    try:
+        ads = parse_otomoto_json(page_html)
+    except RuntimeError:
+        ads = []
+    if not ads and "/osobowe/oferta/" in page_html:
+        raise RuntimeError("otomoto: ссылки на объявления есть, но карточки не разобраны (смена вёрстки?)")
+    return ads
+
+
+def parse_otomoto_json(page_html):
     soup = BeautifulSoup(page_html, "html.parser")
     tag = soup.find("script", id="__NEXT_DATA__")
     if not tag or not tag.string:
