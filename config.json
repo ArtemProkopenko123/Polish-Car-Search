@@ -4,6 +4,7 @@
     "chat_id": "ЗАДАЁТСЯ_ЧЕРЕЗ_RAILWAY_VARIABLES"
   },
   "max_messages_per_run": 15,
+  "check_interval_minutes": 10,
   "searches": [
     {
       "name": "Otomoto: example",
