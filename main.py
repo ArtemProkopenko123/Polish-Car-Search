@@ -223,7 +223,8 @@ def tg_send(token, chat_id, text, preview=True):
         if r.status_code == 429:
             time.sleep(r.json().get("parameters", {}).get("retry_after", 5) + 1)
             continue
-        r.raise_for_status()
+        if not r.ok:  # показываем причину от Telegram, а не просто "400 Bad Request"
+            raise RuntimeError(f"Telegram {r.status_code}: {r.json().get('description', r.text)}")
         return
     raise RuntimeError("Telegram: слишком много запросов")
 
@@ -401,7 +402,8 @@ def cmd_list(token, chat_id, cfg):
     if not searches:
         tg_send(token, chat_id, "Список пуст. Пришлите ссылку на поиск, чтобы добавить.", preview=False)
         return
-    lines = [f"{i}. <b>{html.escape(s['name'])}</b>\n{html.escape(s['url'])}"
+    # ссылка под названием: длинные URL не съедают лимит Telegram в 4096 символов
+    lines = [f"{i}. <a href=\"{html.escape(s['url'])}\">{html.escape(s['name'])}</a>"
              for i, s in enumerate(searches, 1)]
     tg_send(token, chat_id, "Мои поиски:\n\n" + "\n\n".join(lines), preview=False)
 
