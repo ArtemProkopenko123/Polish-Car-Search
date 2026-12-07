@@ -1,14 +1,9 @@
 {
   "telegram": {
-    "token": "ЗАДАЁТСЯ_ЧЕРЕЗ_RAILWAY_VARIABLES",
-    "chat_id": "ЗАДАЁТСЯ_ЧЕРЕЗ_RAILWAY_VARIABLES"
+    "token": "SET_VIA_ENV_TELEGRAM_BOT_TOKEN",
+    "chat_id": "SET_VIA_ENV_TELEGRAM_CHAT_ID"
   },
   "max_messages_per_run": 15,
   "check_interval_minutes": 10,
-  "searches": [
-    {
-      "name": "Otomoto: example",
-      "url": "https://www.otomoto.pl/osobowe/"
-    }
-  ]
+  "searches": []
 }
